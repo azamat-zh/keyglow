@@ -7,6 +7,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLockFile>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QUuid>
@@ -36,10 +37,10 @@ QColor parseMultiIntensity(const QString &text) {
 
 QVector<Backend::Preset> defaultPresets() {
     return {
-        {QStringLiteral("work"), QStringLiteral("Work"), QColor(QStringLiteral("#FFF4E6")), 75},
-        {QStringLiteral("night"), QStringLiteral("Night"), QColor(QStringLiteral("#FF9E44")), 30},
-        {QStringLiteral("focus"), QStringLiteral("Focus"), QColor(QStringLiteral("#7AA2F7")), 65},
-        {QStringLiteral("vivid"), QStringLiteral("Vivid"), QColor(QStringLiteral("#C678DD")), 100},
+        {QStringLiteral("work"), QStringLiteral("Work"), QColor(QStringLiteral("#FFF4E6")), 75, QStringLiteral("static"), 50, 8},
+        {QStringLiteral("hearth"), QStringLiteral("Fireplace"), QColor(QStringLiteral("#FF6814")), 80, QStringLiteral("fireplace"), 55, 8},
+        {QStringLiteral("flow"), QStringLiteral("Flow"), QColor(QStringLiteral("#7AA2F7")), 75, QStringLiteral("gradient"), 45, 8},
+        {QStringLiteral("typing"), QStringLiteral("Typing"), QColor(QStringLiteral("#89B4FA")), 70, QStringLiteral("typing"), 50, 8},
     };
 }
 
@@ -48,14 +49,33 @@ QVector<Backend::Preset> defaultPresets() {
 Backend::Backend(const QString &ledsRoot,
                  const QString &configPath,
                  const QString &platformModePath,
+                 bool daemonMode,
+                 const QString &interruptsPath,
                  QObject *parent)
     : QObject(parent),
       m_ledsRoot(ledsRoot),
       m_configPath(configPath.isEmpty() ? defaultConfigPath() : configPath),
-      m_platformModePath(platformModePath) {
+      m_platformModePath(platformModePath),
+      m_daemonMode(daemonMode),
+      m_keyWatcher(interruptsPath, QStringLiteral("/sys/class/input"), this) {
+    m_clock.start();
+
     m_saveTimer.setSingleShot(true);
-    m_saveTimer.setInterval(250);
+    m_saveTimer.setInterval(200);
     connect(&m_saveTimer, &QTimer::timeout, this, &Backend::saveConfigNow);
+
+    // 60ms ticks (~16 FPS) keep animations smooth while staying well within
+    // Clevo's ~14ms EC ACPI transaction time.
+    m_effectTimer.setInterval(60);
+    connect(&m_effectTimer, &QTimer::timeout, this, &Backend::onEffectTick);
+
+    connect(&m_keyWatcher, &LaptopKeyWatcher::activityDetected,
+            this, &Backend::triggerTypingActivity);
+
+    connect(&m_configWatcher, &QFileSystemWatcher::fileChanged,
+            this, &Backend::reloadFromExternalConfig);
+    connect(&m_configWatcher, &QFileSystemWatcher::directoryChanged,
+            this, &Backend::reloadFromExternalConfig);
 
     m_presets = defaultPresets();
     loadConfig();
@@ -71,11 +91,33 @@ Backend::Backend(const QString &ledsRoot,
             m_lastOnBrightness = m_brightness;
         syncHsvFromColor(z.color);
     }
+
+    m_previewColor = activeColor();
+    m_previewBrightness = m_brightness;
+    updateEffectLoop();
 }
 
 Backend::~Backend() {
-    if (m_dirtyConfig)
+    m_effectTimer.stop();
+    m_keyWatcher.stop();
+    if (m_dirtyConfig && !m_daemonMode)
         saveConfigNow();
+}
+
+QString Backend::daemonLockPath() {
+    const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    const QString dir = runtime.isEmpty() ? QDir::tempPath() : runtime;
+    return dir + QStringLiteral("/keyglow-daemon.lock");
+}
+
+bool Backend::isDaemonRunning() {
+    QLockFile probe(daemonLockPath());
+    probe.setStaleLockTime(0);
+    if (probe.tryLock(0)) {
+        probe.unlock();
+        return false;
+    }
+    return true;
 }
 
 bool Backend::writable() const {
@@ -127,6 +169,9 @@ QVariantList Backend::presets() const {
         map.insert(QStringLiteral("name"), p.name);
         map.insert(QStringLiteral("color"), p.color.name(QColor::HexRgb).toUpper());
         map.insert(QStringLiteral("brightness"), p.brightness);
+        map.insert(QStringLiteral("mode"), p.mode);
+        map.insert(QStringLiteral("speed"), p.speed);
+        map.insert(QStringLiteral("typingTimeout"), p.typingTimeout);
         list.append(map);
     }
     return list;
@@ -137,7 +182,12 @@ QString Backend::activePresetId() const {
         return QString();
     const QColor current = activeColor();
     for (const Preset &p : m_presets) {
-        if (p.brightness == m_brightness && (!supportsRgb() || p.color == current))
+        if (p.mode != m_effectMode || p.brightness != m_brightness)
+            continue;
+        // Color-independent modes (gradient, fireplace) match on mode + brightness.
+        if (p.mode == QStringLiteral("gradient") || p.mode == QStringLiteral("fireplace"))
+            return p.id;
+        if (!supportsRgb() || p.color == current)
             return p.id;
     }
     return QString();
@@ -150,7 +200,11 @@ void Backend::setThemeAccent(const QColor &accent) {
     if (m_matchTheme && supportsRgb()) {
         setActiveColorInternal(m_themeAccent);
         syncHsvFromColor(m_themeAccent);
-        applyToHardware();
+        if (!EffectEngine::isDynamicMode(m_effectMode)) {
+            m_previewColor = m_themeAccent;
+            applyToHardware();
+            emit previewChanged();
+        }
     }
     emit stateChanged();
 }
@@ -174,20 +228,36 @@ void Backend::setLinkZones(bool linked) {
         const QColor c = activeColor();
         for (Zone &z : m_zones)
             z.color = c;
-        applyToHardware();
+        if (!EffectEngine::isDynamicMode(m_effectMode))
+            applyToHardware();
         scheduleSave();
     }
     emit stateChanged();
 }
 
+void Backend::setWindowActive(bool active) {
+    if (m_windowActive == active)
+        return;
+    m_windowActive = active;
+    updateEffectLoop();
+    emit stateChanged();
+}
+
+void Backend::startConfigWatcher() {
+    rearmConfigWatcher();
+}
+
 void Backend::refresh() {
     detectHardware();
-    if (!m_zones.isEmpty()) {
+    if (!m_zones.isEmpty() && !EffectEngine::isDynamicMode(m_effectMode)) {
         const Zone &z = m_zones[qBound(0, m_selectedZone, m_zones.size() - 1)];
         m_brightness = rawToPercent(z.rawBrightness, z.maxBrightness);
         if (m_brightness > 0)
             m_lastOnBrightness = m_brightness;
         syncHsvFromColor(z.color);
+        m_previewColor = z.color;
+        m_previewBrightness = m_brightness;
+        emit previewChanged();
     }
     emit stateChanged();
 }
@@ -212,8 +282,15 @@ void Backend::setBrightness(int percent) {
     m_brightness = clamped;
     for (Zone &z : m_zones)
         z.rawBrightness = percentToRaw(m_brightness, z.maxBrightness);
-    applyToHardware();
-    scheduleSave();
+
+    if (!EffectEngine::isDynamicMode(m_effectMode) || m_brightness == 0) {
+        m_previewColor = activeColor();
+        m_previewBrightness = m_brightness;
+        applyToHardware();
+        emit previewChanged();
+    }
+    updateEffectLoop();
+    scheduleSave(!m_daemonMode && EffectEngine::isDynamicMode(m_effectMode));
     if (changed || m_statusCode != QStringLiteral("ok"))
         emit stateChanged();
 }
@@ -229,14 +306,22 @@ void Backend::setColor(const QColor &c) {
     m_matchTheme = false;
     setActiveColorInternal(opaque);
     syncHsvFromColor(opaque);
-    // If the keyboard was off when the user explicitly chose a color, turn it
-    // on to their remembered brightness so they can see the new color.
+    // Picking a specific color while in a rainbow/fire mode switches back to
+    // static so the user sees the color they picked immediately.
+    if (m_effectMode == QStringLiteral("gradient") || m_effectMode == QStringLiteral("fireplace"))
+        m_effectMode = QStringLiteral("static");
     if (m_brightness == 0) {
         m_brightness = m_lastOnBrightness > 0 ? m_lastOnBrightness : 70;
         for (Zone &z : m_zones)
             z.rawBrightness = percentToRaw(m_brightness, z.maxBrightness);
     }
-    applyToHardware();
+    if (!EffectEngine::isDynamicMode(m_effectMode)) {
+        m_previewColor = opaque;
+        m_previewBrightness = m_brightness;
+        applyToHardware();
+        emit previewChanged();
+    }
+    updateEffectLoop();
     scheduleSave();
     emit stateChanged();
 }
@@ -262,19 +347,82 @@ void Backend::setHsv(qreal h, qreal s, qreal v) {
     m_hue = qBound(0.0, h, 1.0);
     m_saturation = qBound(0.0, s, 1.0);
     m_value = qBound(0.0, v, 1.0);
-    // Avoid hue wrapping 1.0 to -1 in QColor::fromHsvF.
     const qreal safeHue = m_hue >= 1.0 ? 0.0 : m_hue;
     const QColor c = QColor::fromHsvF(safeHue, m_saturation, m_value);
     m_matchTheme = false;
     setActiveColorInternal(c);
+    if (m_effectMode == QStringLiteral("gradient") || m_effectMode == QStringLiteral("fireplace"))
+        m_effectMode = QStringLiteral("static");
     if (m_brightness == 0) {
         m_brightness = m_lastOnBrightness > 0 ? m_lastOnBrightness : 70;
         for (Zone &z : m_zones)
             z.rawBrightness = percentToRaw(m_brightness, z.maxBrightness);
     }
-    applyToHardware();
+    if (!EffectEngine::isDynamicMode(m_effectMode)) {
+        m_previewColor = c;
+        m_previewBrightness = m_brightness;
+        applyToHardware();
+        emit previewChanged();
+    }
+    updateEffectLoop();
     scheduleSave();
     emit stateChanged();
+}
+
+void Backend::setEffectMode(const QString &mode) {
+    const QString normalized = EffectEngine::normalizeMode(mode);
+    if (m_effectMode == normalized)
+        return;
+    m_effectMode = normalized;
+    if (m_brightness == 0) {
+        m_brightness = m_lastOnBrightness > 0 ? m_lastOnBrightness : 70;
+        for (Zone &z : m_zones)
+            z.rawBrightness = percentToRaw(m_brightness, z.maxBrightness);
+    }
+    if (m_effectMode == QStringLiteral("typing")) {
+        // Start idle (off) until a key is pressed on the laptop keyboard.
+        m_lastTypingAtSec = -1000.0;
+        m_typingWakeAtSec = -1000.0;
+        m_typingActive = false;
+    }
+    if (!EffectEngine::isDynamicMode(m_effectMode)) {
+        m_previewColor = activeColor();
+        m_previewBrightness = m_brightness;
+        applyToHardware();
+        emit previewChanged();
+    }
+    updateEffectLoop();
+    scheduleSave(true);
+    emit stateChanged();
+}
+
+void Backend::setEffectSpeed(int speed) {
+    const int clamped = qBound(1, speed, 100);
+    if (m_effectSpeed == clamped)
+        return;
+    m_effectSpeed = clamped;
+    scheduleSave();
+    emit stateChanged();
+}
+
+void Backend::setTypingTimeout(int seconds) {
+    const int clamped = qBound(2, seconds, 60);
+    if (m_typingTimeout == clamped)
+        return;
+    m_typingTimeout = clamped;
+    scheduleSave();
+    emit stateChanged();
+}
+
+void Backend::triggerTypingActivity() {
+    const double now = m_clock.elapsed() / 1000.0;
+    const double prevIdle = now - m_lastTypingAtSec;
+    if (prevIdle > m_typingTimeout + 0.95 || m_lastTypingAtSec < 0.0)
+        m_typingWakeAtSec = now;
+    m_lastTypingAtSec = now;
+    m_typingActive = true;
+    if (m_effectMode == QStringLiteral("typing") && powerOn())
+        onEffectTick();
 }
 
 void Backend::setMatchTheme(bool enabled) {
@@ -284,14 +432,22 @@ void Backend::setMatchTheme(bool enabled) {
     if (m_matchTheme && supportsRgb()) {
         setActiveColorInternal(m_themeAccent);
         syncHsvFromColor(m_themeAccent);
+        if (m_effectMode == QStringLiteral("gradient") || m_effectMode == QStringLiteral("fireplace"))
+            m_effectMode = QStringLiteral("static");
         if (m_brightness == 0) {
             m_brightness = m_lastOnBrightness > 0 ? m_lastOnBrightness : 70;
             for (Zone &z : m_zones)
                 z.rawBrightness = percentToRaw(m_brightness, z.maxBrightness);
         }
-        applyToHardware();
+        if (!EffectEngine::isDynamicMode(m_effectMode)) {
+            m_previewColor = m_themeAccent;
+            m_previewBrightness = m_brightness;
+            applyToHardware();
+            emit previewChanged();
+        }
+        updateEffectLoop();
     }
-    scheduleSave();
+    scheduleSave(true);
     emit stateChanged();
 }
 
@@ -309,7 +465,6 @@ void Backend::setHardwareMode(int mode) {
         m_statusCode = QStringLiteral("write_error");
         m_errorDetail = err;
     } else if (m_hardwareMode == 0) {
-        // Switching back to custom/static mode needs color and brightness re-applied.
         applyToHardware();
     }
     scheduleSave();
@@ -324,6 +479,9 @@ void Backend::applyPreset(int index) {
     m_brightness = qBound(0, p.brightness, 100);
     if (m_brightness > 0)
         m_lastOnBrightness = m_brightness;
+    m_effectMode = EffectEngine::normalizeMode(p.mode);
+    m_effectSpeed = qBound(1, p.speed, 100);
+    m_typingTimeout = qBound(2, p.typingTimeout, 60);
     for (Zone &z : m_zones)
         z.rawBrightness = percentToRaw(m_brightness, z.maxBrightness);
     if (supportsRgb() && p.color.isValid()) {
@@ -331,8 +489,19 @@ void Backend::applyPreset(int index) {
             z.color = p.color;
         syncHsvFromColor(p.color);
     }
-    applyToHardware();
-    scheduleSave();
+    if (m_effectMode == QStringLiteral("typing")) {
+        m_lastTypingAtSec = -1000.0;
+        m_typingWakeAtSec = -1000.0;
+        m_typingActive = false;
+    }
+    if (!EffectEngine::isDynamicMode(m_effectMode)) {
+        m_previewColor = activeColor();
+        m_previewBrightness = m_brightness;
+        applyToHardware();
+        emit previewChanged();
+    }
+    updateEffectLoop();
+    scheduleSave(true);
     emit stateChanged();
 }
 
@@ -342,13 +511,15 @@ void Backend::savePreset(const QString &name) {
         return;
     const QColor current = activeColor();
     const int pct = m_brightness > 0 ? m_brightness : m_lastOnBrightness;
-    // Update an existing preset with the same name rather than duplicating it.
     for (Preset &p : m_presets) {
         if (p.name.compare(trimmed, Qt::CaseInsensitive) == 0) {
             p.name = trimmed;
             p.color = current;
             p.brightness = pct;
-            scheduleSave();
+            p.mode = m_effectMode;
+            p.speed = m_effectSpeed;
+            p.typingTimeout = m_typingTimeout;
+            scheduleSave(true);
             emit presetsChanged();
             emit stateChanged();
             return;
@@ -359,8 +530,11 @@ void Backend::savePreset(const QString &name) {
     p.name = trimmed;
     p.color = current;
     p.brightness = pct;
+    p.mode = m_effectMode;
+    p.speed = m_effectSpeed;
+    p.typingTimeout = m_typingTimeout;
     m_presets.append(p);
-    scheduleSave();
+    scheduleSave(true);
     emit presetsChanged();
     emit stateChanged();
 }
@@ -371,7 +545,7 @@ void Backend::removePreset(const QString &id) {
     if (it == m_presets.end())
         return;
     m_presets.erase(it, m_presets.end());
-    scheduleSave();
+    scheduleSave(true);
     emit presetsChanged();
     emit stateChanged();
 }
@@ -386,6 +560,10 @@ bool Backend::applySavedConfig() {
     }
     for (Zone &z : m_zones)
         z.rawBrightness = percentToRaw(m_brightness, z.maxBrightness);
+    if (EffectEngine::isDynamicMode(m_effectMode) && powerOn()) {
+        onEffectTick();
+        return m_statusCode == QStringLiteral("ok");
+    }
     return applyToHardware();
 }
 
@@ -401,6 +579,9 @@ bool Backend::saveConfigNow() {
     root.insert(QStringLiteral("brightness"), m_brightness);
     root.insert(QStringLiteral("lastOnBrightness"), m_lastOnBrightness);
     root.insert(QStringLiteral("color"), activeColor().name(QColor::HexRgb).toUpper());
+    root.insert(QStringLiteral("mode"), m_effectMode);
+    root.insert(QStringLiteral("speed"), m_effectSpeed);
+    root.insert(QStringLiteral("typingTimeout"), m_typingTimeout);
     root.insert(QStringLiteral("matchTheme"), m_matchTheme);
     root.insert(QStringLiteral("linkZones"), m_linkZones);
     root.insert(QStringLiteral("hardwareMode"), m_hardwareMode);
@@ -417,20 +598,31 @@ bool Backend::saveConfigNow() {
         obj.insert(QStringLiteral("name"), p.name);
         obj.insert(QStringLiteral("color"), p.color.name(QColor::HexRgb).toUpper());
         obj.insert(QStringLiteral("brightness"), p.brightness);
+        obj.insert(QStringLiteral("mode"), p.mode);
+        obj.insert(QStringLiteral("speed"), p.speed);
+        obj.insert(QStringLiteral("typingTimeout"), p.typingTimeout);
         presetsArray.append(obj);
     }
     root.insert(QStringLiteral("presets"), presetsArray);
 
     // Save atomically without direct-write fallback so a permission failure
     // never truncates the existing config file.
+    const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    m_suppressWatcher = true;
+    m_lastSavedPayload = payload;
     QSaveFile file(m_configPath);
     file.setDirectWriteFallback(false);
-    if (!file.open(QIODevice::WriteOnly))
+    if (!file.open(QIODevice::WriteOnly)) {
+        m_suppressWatcher = false;
         return false;
-    const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
-    if (file.write(payload) != payload.size())
+    }
+    if (file.write(payload) != payload.size()) {
+        m_suppressWatcher = false;
         return false;
-    return file.commit();
+    }
+    const bool ok = file.commit();
+    QTimer::singleShot(80, this, [this] { m_suppressWatcher = false; });
+    return ok;
 }
 
 void Backend::detectHardware() {
@@ -480,7 +672,6 @@ void Backend::detectHardware() {
         m_zones.append(z);
     }
 
-    // Restore saved zone colors onto newly detected zones if we loaded a config.
     if (m_hasSavedConfig && !previousColors.isEmpty()) {
         for (int i = 0; i < m_zones.size(); ++i) {
             if (i < previousColors.size() && previousColors[i].isValid())
@@ -510,25 +701,37 @@ void Backend::loadConfig() {
     if (!file.open(QIODevice::ReadOnly))
         return;
 
-    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+    const QByteArray raw = file.readAll();
+    const QJsonDocument doc = QJsonDocument::fromJson(raw);
     if (!doc.isObject())
         return;
 
+    m_lastSavedPayload = raw;
     const QJsonObject root = doc.object();
     m_hasSavedConfig = true;
     m_brightness = qBound(0, root.value(QStringLiteral("brightness")).toInt(70), 100);
     m_lastOnBrightness = qBound(1, root.value(QStringLiteral("lastOnBrightness")).toInt(70), 100);
+    m_effectMode = EffectEngine::normalizeMode(root.value(QStringLiteral("mode")).toString(QStringLiteral("static")));
+    m_effectSpeed = qBound(1, root.value(QStringLiteral("speed")).toInt(50), 100);
+    m_typingTimeout = qBound(2, root.value(QStringLiteral("typingTimeout")).toInt(8), 60);
     m_matchTheme = root.value(QStringLiteral("matchTheme")).toBool(false);
     m_linkZones = root.value(QStringLiteral("linkZones")).toBool(true);
     m_hardwareMode = qBound(0, root.value(QStringLiteral("hardwareMode")).toInt(0), 7);
 
     const QColor savedColor(root.value(QStringLiteral("color")).toString(QStringLiteral("#FFFFFF")));
-    const QColor effectiveColor = savedColor.isValid() ? savedColor : Qt::white;
+    const QColor effectiveColor = m_matchTheme ? m_themeAccent
+                                               : (savedColor.isValid() ? savedColor : Qt::white);
     syncHsvFromColor(effectiveColor);
 
     const QJsonArray zoneColorsArray = root.value(QStringLiteral("zoneColors")).toArray();
-    if (!zoneColorsArray.isEmpty()) {
-        m_zones.clear();
+    if (!m_zones.isEmpty()) {
+        for (int i = 0; i < m_zones.size(); ++i) {
+            const QColor zc = (i < zoneColorsArray.size())
+                ? QColor(zoneColorsArray[i].toString())
+                : effectiveColor;
+            m_zones[i].color = m_matchTheme ? m_themeAccent : (zc.isValid() ? zc : effectiveColor);
+        }
+    } else if (!zoneColorsArray.isEmpty()) {
         for (const QJsonValue &v : zoneColorsArray) {
             Zone placeholder;
             const QColor c(v.toString());
@@ -556,15 +759,179 @@ void Backend::loadConfig() {
             p.name = name;
             p.color = c;
             p.brightness = qBound(0, obj.value(QStringLiteral("brightness")).toInt(70), 100);
+            p.mode = EffectEngine::normalizeMode(obj.value(QStringLiteral("mode")).toString(QStringLiteral("static")));
+            p.speed = qBound(1, obj.value(QStringLiteral("speed")).toInt(50), 100);
+            p.typingTimeout = qBound(2, obj.value(QStringLiteral("typingTimeout")).toInt(8), 60);
             loaded.append(p);
         }
         m_presets = loaded;
     }
 }
 
-void Backend::scheduleSave() {
-    m_dirtyConfig = true;
-    m_saveTimer.start();
+void Backend::reloadFromExternalConfig() {
+    rearmConfigWatcher();
+    if (m_suppressWatcher)
+        return;
+
+    QFile file(m_configPath);
+    if (!file.open(QIODevice::ReadOnly))
+        return;
+    const QByteArray raw = file.readAll();
+    if (raw.isEmpty() || raw == m_lastSavedPayload)
+        return;
+
+    const QString prevMode = m_effectMode;
+    loadConfig();
+    if (m_effectMode == QStringLiteral("typing") && prevMode != QStringLiteral("typing")) {
+        m_lastTypingAtSec = -1000.0;
+        m_typingWakeAtSec = -1000.0;
+        m_typingActive = false;
+    }
+
+    if (m_daemonMode) {
+        m_lastHwRawBrightness = -1;
+        if (!EffectEngine::isDynamicMode(m_effectMode) || !powerOn())
+            applyToHardware();
+    } else if (!EffectEngine::isDynamicMode(m_effectMode)) {
+        m_previewColor = activeColor();
+        m_previewBrightness = m_brightness;
+        emit previewChanged();
+    }
+
+    updateEffectLoop();
+    emit presetsChanged();
+    emit stateChanged();
+}
+
+void Backend::rearmConfigWatcher() {
+    if (!m_configWatcher.files().isEmpty())
+        m_configWatcher.removePaths(m_configWatcher.files());
+    if (!m_configWatcher.directories().isEmpty())
+        m_configWatcher.removePaths(m_configWatcher.directories());
+
+    const QFileInfo info(m_configPath);
+    const QString dirPath = info.absolutePath();
+    if (QFileInfo::exists(dirPath))
+        m_configWatcher.addPath(dirPath);
+    else if (QFileInfo::exists(QFileInfo(dirPath).absolutePath()))
+        m_configWatcher.addPath(QFileInfo(dirPath).absolutePath());
+
+    if (info.exists())
+        m_configWatcher.addPath(m_configPath);
+}
+
+void Backend::scheduleSave(bool immediate) {
+    if (m_daemonMode)
+        return;
+    if (immediate) {
+        saveConfigNow();
+    } else {
+        m_dirtyConfig = true;
+        m_saveTimer.start();
+    }
+}
+
+void Backend::updateEffectLoop() {
+    const bool dynamic = EffectEngine::isDynamicMode(m_effectMode) && powerOn();
+    const bool shouldAnimate = dynamic && (m_daemonMode || m_windowActive);
+
+    if (m_effectMode == QStringLiteral("typing") && powerOn() && (m_daemonMode || m_windowActive)) {
+        m_keyWatcher.start();
+    } else {
+        m_keyWatcher.stop();
+        if (m_typingActive) {
+            m_typingActive = false;
+            emit previewChanged();
+        }
+    }
+
+    if (shouldAnimate) {
+        if (!m_effectTimer.isActive())
+            m_effectTimer.start();
+        onEffectTick();
+    } else {
+        m_effectTimer.stop();
+        const QColor staticColor = activeColor();
+        if (m_previewColor != staticColor || m_previewBrightness != m_brightness) {
+            m_previewColor = staticColor;
+            m_previewBrightness = m_brightness;
+            emit previewChanged();
+        }
+    }
+}
+
+void Backend::onEffectTick() {
+    const double now = m_clock.elapsed() / 1000.0;
+    EffectParams params;
+    params.mode = m_effectMode;
+    params.baseColor = activeColor();
+    params.targetBrightness = m_brightness;
+    params.speed = m_effectSpeed;
+    params.typingTimeoutSec = m_typingTimeout;
+    params.powerOn = powerOn();
+
+    const double idleSec = m_lastTypingAtSec < 0.0 ? -1.0 : (now - m_lastTypingAtSec);
+    const double activeForSec = m_typingWakeAtSec < 0.0 ? 0.0 : (now - m_typingWakeAtSec);
+    const EffectFrame frame = EffectEngine::computeFrame(params, now, idleSec, activeForSec);
+
+    const bool nowTypingActive = (m_effectMode == QStringLiteral("typing") && frame.brightness > 0);
+    if (m_previewColor != frame.color || m_previewBrightness != frame.brightness || m_typingActive != nowTypingActive) {
+        m_previewColor = frame.color;
+        m_previewBrightness = frame.brightness;
+        m_typingActive = nowTypingActive;
+        emit previewChanged();
+    }
+
+    // In daemon mode, always drive hardware; in standalone GUI mode, drive
+    // hardware only if the background daemon isn't already running.
+    if (m_daemonMode || !isDaemonRunning())
+        applyFrameToHardware(frame.color, frame.brightness, false);
+}
+
+bool Backend::applyFrameToHardware(const QColor &frameColor, int brightnessPct, bool force) {
+    if (m_zones.isEmpty()) {
+        m_statusCode = QStringLiteral("no_device");
+        m_errorDetail = m_ledsRoot;
+        return false;
+    }
+    if (!writable()) {
+        m_statusCode = QStringLiteral("no_permission");
+        m_errorDetail = m_zones.first().path;
+        return false;
+    }
+
+    const int raw = percentToRaw(brightnessPct, maxBrightness());
+    if (!force && raw == m_lastHwRawBrightness && (!supportsRgb() || frameColor == m_lastHwColor))
+        return true;
+
+    QString err;
+    for (const Zone &z : m_zones) {
+        // Clevo's multicolor LED driver caches multi_intensity until brightness
+        // is written, so write RGB first and brightness second to commit both.
+        if (z.rgb) {
+            const QByteArray rgbPayload = QByteArray::number(frameColor.red()) + ' '
+                + QByteArray::number(frameColor.green()) + ' '
+                + QByteArray::number(frameColor.blue()) + '\n';
+            if (!writeSysfsFile(z.path + QStringLiteral("/multi_intensity"), rgbPayload, &err)) {
+                m_statusCode = QStringLiteral("write_error");
+                m_errorDetail = err;
+                return false;
+            }
+        }
+        const int zRaw = percentToRaw(brightnessPct, z.maxBrightness);
+        if (!writeSysfsFile(z.path + QStringLiteral("/brightness"),
+                            QByteArray::number(zRaw) + '\n', &err)) {
+            m_statusCode = QStringLiteral("write_error");
+            m_errorDetail = err;
+            return false;
+        }
+    }
+
+    m_lastHwColor = frameColor;
+    m_lastHwRawBrightness = raw;
+    m_statusCode = QStringLiteral("ok");
+    m_errorDetail.clear();
+    return true;
 }
 
 bool Backend::applyToHardware() {
@@ -581,8 +948,6 @@ bool Backend::applyToHardware() {
 
     QString err;
     for (const Zone &z : m_zones) {
-        // Clevo's multicolor LED driver caches multi_intensity until brightness
-        // is written, so write RGB first and brightness second to commit both.
         if (z.rgb) {
             const QByteArray rgbPayload = QByteArray::number(z.color.red()) + ' '
                 + QByteArray::number(z.color.green()) + ' '
@@ -602,6 +967,8 @@ bool Backend::applyToHardware() {
         }
     }
 
+    m_lastHwColor = activeColor();
+    m_lastHwRawBrightness = rawBrightness();
     m_statusCode = QStringLiteral("ok");
     m_errorDetail.clear();
     return true;
@@ -610,8 +977,6 @@ bool Backend::applyToHardware() {
 void Backend::syncHsvFromColor(const QColor &c) {
     float h = 0.0f, s = 0.0f, v = 0.0f;
     c.getHsvF(&h, &s, &v);
-    // Keep the previous hue when the color is achromatic so the hue slider
-    // doesn't snap back to red when picking white or gray.
     if (h >= 0.0f)
         m_hue = qBound(0.0, static_cast<qreal>(h), 1.0);
     m_saturation = qBound(0.0, static_cast<qreal>(s), 1.0);

@@ -14,6 +14,7 @@
 #include <QtTest>
 
 #include "backend.h"
+#include "effectengine.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -339,6 +340,99 @@ private slots:
         QCOMPARE(readText(mono + "/white:kbd_backlight/brightness"), QString("2"));
     }
 
+    void effectEngineComputesModes() {
+        EffectParams p;
+        p.baseColor = QColor("#89B4FA");
+        p.targetBrightness = 80;
+        p.speed = 50;
+        p.typingTimeoutSec = 5;
+        p.powerOn = true;
+
+        p.mode = "static";
+        const EffectFrame stat = EffectEngine::computeFrame(p, 1.5);
+        QCOMPARE(stat.color, p.baseColor);
+        QCOMPARE(stat.brightness, 80);
+
+        p.mode = "breathe";
+        const EffectFrame b0 = EffectEngine::computeFrame(p, 0.0);
+        const EffectFrame bHalf = EffectEngine::computeFrame(p, 2.2);
+        QVERIFY(b0.brightness < bHalf.brightness);
+        QVERIFY(bHalf.brightness <= 80);
+
+        p.mode = "gradient";
+        const EffectFrame g0 = EffectEngine::computeFrame(p, 0.0);
+        const EffectFrame g1 = EffectEngine::computeFrame(p, 5.0);
+        QVERIFY(g0.color != g1.color);
+        QCOMPARE(g1.brightness, 80);
+
+        p.mode = "fireplace";
+        const EffectFrame f0 = EffectEngine::computeFrame(p, 0.4);
+        const EffectFrame f1 = EffectEngine::computeFrame(p, 2.7);
+        QCOMPARE(f0.color.red(), 255);
+        QVERIFY(f0.color.green() > f0.color.blue());
+        QVERIFY(f0.color.blue() <= 35);
+        QVERIFY(f0.brightness >= 30 && f0.brightness <= 80);
+        QVERIFY(f0 != f1);
+
+        p.mode = "typing";
+        QCOMPARE(EffectEngine::computeFrame(p, 1.0, -1.0, 0.0).brightness, 0);
+        QCOMPARE(EffectEngine::computeFrame(p, 2.0, 0.5, 0.5).brightness, 80);
+        const EffectFrame fading = EffectEngine::computeFrame(p, 7.5, 5.4, 5.4);
+        QVERIFY(fading.brightness > 0 && fading.brightness < 80);
+        QCOMPARE(EffectEngine::computeFrame(p, 9.0, 7.0, 7.0).brightness, 0);
+    }
+
+    void laptopKeyWatcherDetectsIrq1Only() {
+        QTemporaryDir dir;
+        const QString irqFile = dir.path() + "/interrupts";
+        const QString emptySysInput = dir.path() + "/sys_input";
+        QVERIFY(QDir().mkpath(emptySysInput));
+        QVERIFY(write(irqFile,
+                      "           CPU0       CPU1\n"
+                      "   1:         10          2   IR-IO-APIC    1-edge      i8042\n"
+                      "  12:        100         55   IR-IO-APIC   12-edge      i8042\n"));
+
+        QCOMPARE(LaptopKeyWatcher::readKeyboardIrqCount(irqFile), 12);
+
+        LaptopKeyWatcher watcher(irqFile, emptySysInput);
+        QSignalSpy spy(&watcher, &LaptopKeyWatcher::activityDetected);
+        watcher.start();
+        QVERIFY(!watcher.usingEvdev());
+
+        // Touchpad / IRQ 12 change must not trigger laptop keyboard activity.
+        QVERIFY(write(irqFile,
+                      "           CPU0       CPU1\n"
+                      "   1:         10          2   IR-IO-APIC    1-edge      i8042\n"
+                      "  12:        120         60   IR-IO-APIC   12-edge      i8042\n"));
+        QTest::qWait(160);
+        QCOMPARE(spy.count(), 0);
+
+        // Built-in keyboard IRQ 1 increment triggers activity.
+        QVERIFY(write(irqFile,
+                      "           CPU0       CPU1\n"
+                      "   1:         11          2   IR-IO-APIC    1-edge      i8042\n"
+                      "  12:        120         60   IR-IO-APIC   12-edge      i8042\n"));
+        QTRY_VERIFY(spy.count() >= 1);
+        watcher.stop();
+    }
+
+    void backendTypingModeLightsUpOnLaptopActivity() {
+        QTemporaryDir dir;
+        const QString leds = dir.path() + "/leds";
+        const QString irqFile = dir.path() + "/interrupts";
+        QVERIFY(makeFakeLed(leds, "rgb:kbd_backlight", 180, 255, "137 180 250"));
+        QVERIFY(write(irqFile, "   1:  5  0  IR-IO-APIC  1-edge  i8042\n"));
+
+        Backend backend(leds, dir.path() + "/cfg.json", dir.path() + "/no_mode", true, irqFile);
+        backend.setEffectMode("typing");
+        // Starts dark until a built-in laptop key is pressed.
+        QCOMPARE(readText(leds + "/rgb:kbd_backlight/brightness"), QString("0"));
+
+        backend.triggerTypingActivity();
+        QTest::qWait(220);
+        QVERIFY(readText(leds + "/rgb:kbd_backlight/brightness").toInt() > 0);
+    }
+
     void themeFallsBack() {
         QTemporaryDir dir;
         Theme theme(dir.path());
@@ -581,6 +675,19 @@ private slots:
         QTest::keyClick(window, 't');
         QVERIFY(backend.matchTheme());
         QCOMPARE(backend.color(), theme.accent());
+
+        // M cycles through lighting modes (static -> breathe -> gradient -> fireplace -> typing).
+        QCOMPARE(backend.effectMode(), QString("static"));
+        QTest::keyClick(window, 'm');
+        QCOMPARE(backend.effectMode(), QString("breathe"));
+        QTest::keyClick(window, 'm');
+        QCOMPARE(backend.effectMode(), QString("gradient"));
+        QTest::keyClick(window, 'm');
+        QCOMPARE(backend.effectMode(), QString("fireplace"));
+        QTest::keyClick(window, 'm');
+        QCOMPARE(backend.effectMode(), QString("typing"));
+        QTest::keyClick(window, 'm');
+        QCOMPARE(backend.effectMode(), QString("static"));
 
         // S opens Save Preset dialog; typing letters including 'q' must not quit.
         auto *saveDialog = window->findChild<QObject *>("savePresetDialog");

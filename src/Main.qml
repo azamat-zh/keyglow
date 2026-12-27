@@ -5,10 +5,10 @@ import QtQuick.Layouts
 
 ApplicationWindow {
     id: win
-    width: 820
-    height: 604
-    minimumWidth: 680
-    minimumHeight: 520
+    width: 860
+    height: 676
+    minimumWidth: 720
+    minimumHeight: 590
     visible: true
     title: "Keyglow"
     color: theme.background
@@ -18,6 +18,9 @@ ApplicationWindow {
     Material.background: theme.background
     Material.foreground: theme.foreground
 
+    // Pause GUI preview ticks while the window is unfocused.
+    onActiveChanged: backend.windowActive = active
+
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     // Single-key shortcuts pause whenever a text field or modal dialog owns input.
     readonly property bool typing: hexField.activeFocus || savePresetDialog.opened
@@ -25,6 +28,14 @@ ApplicationWindow {
     readonly property color panelColor: theme.colors.lighter_background || (theme.light ? "#ECEEF2" : "#252532")
     readonly property color subtleTextColor: theme.colors.dark_foreground || theme.foreground
     readonly property color borderColor: theme.colors.selection || theme.colors.muted || "#444444"
+
+    readonly property var lightingModes: [
+        { id: "static", label: qsTr("Static") },
+        { id: "breathe", label: qsTr("Breathe") },
+        { id: "gradient", label: qsTr("Flow") },
+        { id: "fireplace", label: qsTr("Fireplace") },
+        { id: "typing", label: qsTr("Typing") }
+    ]
 
     readonly property var quickSwatches: [
         { hex: "#FFF4E6", label: qsTr("Warm White") },
@@ -36,6 +47,16 @@ ApplicationWindow {
         { hex: "#CBA6F7", label: qsTr("Violet") },
         { hex: "#FF3B30", label: qsTr("Crimson") }
     ]
+
+    function cycleMode() {
+        for (let i = 0; i < lightingModes.length; ++i) {
+            if (lightingModes[i].id === backend.effectMode) {
+                backend.setEffectMode(lightingModes[(i + 1) % lightingModes.length].id)
+                return
+            }
+        }
+        backend.setEffectMode("static")
+    }
 
     function statusBannerText() {
         if (backend.statusCode === "no_device")
@@ -53,12 +74,18 @@ ApplicationWindow {
         return qsTr("%1%").arg(Number(val).toLocaleString(Qt.locale(), "f", 0))
     }
 
+    function formatSeconds(val) {
+        void translator.language
+        return qsTr("%1 s").arg(Number(val).toLocaleString(Qt.locale(), "f", 0))
+    }
+
     Shortcut { sequence: "Space"; enabled: !win.typing; onActivated: backend.togglePower() }
     Shortcut { sequence: "Left"; enabled: !win.typing; onActivated: backend.stepBrightness(-10) }
     Shortcut { sequence: "Right"; enabled: !win.typing; onActivated: backend.stepBrightness(10) }
     Shortcut { sequence: "-"; enabled: !win.typing; onActivated: backend.stepBrightness(-10) }
     Shortcut { sequence: "+"; enabled: !win.typing; onActivated: backend.stepBrightness(10) }
     Shortcut { sequence: "="; enabled: !win.typing; onActivated: backend.stepBrightness(10) }
+    Shortcut { sequence: "M"; enabled: !win.typing; onActivated: win.cycleMode() }
     Shortcut { sequence: "T"; enabled: !win.typing && backend.supportsRgb; onActivated: backend.toggleMatchTheme() }
     Shortcut { sequence: "S"; enabled: !win.typing; onActivated: savePresetDialog.open() }
     Shortcut { sequence: "R"; enabled: !win.typing; onActivated: backend.refresh() }
@@ -79,7 +106,7 @@ ApplicationWindow {
         ColumnLayout {
             anchors.fill: parent
             anchors.margins: 20
-            spacing: 16
+            spacing: 14
 
             // Header bar: title, device status, theme sync, and master power toggle.
             RowLayout {
@@ -199,7 +226,7 @@ ApplicationWindow {
                 }
             }
 
-            // Main two-column workspace: preview/brightness/presets on the left,
+            // Main two-column workspace: preview/modes/brightness/presets on the left,
             // interactive color controls on the right.
             RowLayout {
                 Layout.fillWidth: true
@@ -211,19 +238,19 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     Layout.preferredWidth: 1
-                    spacing: 14
+                    spacing: 12
 
                     // Stylized keyboard live preview.
                     KeyboardPreview {
                         id: preview
                         objectName: "keyboardPreview"
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 162
-                        ledColor: backend.color
-                        brightnessFraction: backend.brightness / 100.0
+                        Layout.preferredHeight: 152
+                        ledColor: backend.previewColor
+                        brightnessFraction: backend.previewBrightness / 100.0
                         zoneColors: backend.zoneColors
                         selectedZone: backend.selectedZone
-                        multiZone: backend.zoneCount > 1 && !backend.linkZones
+                        multiZone: backend.zoneCount > 1 && !backend.linkZones && backend.effectMode === "static"
                         cornerRadius: theme.radius
                         surfaceColor: theme.light ? "#232530" : (theme.colors.darker_background || "#111118")
                         frameBorderColor: win.borderColor
@@ -264,10 +291,141 @@ ApplicationWindow {
                         }
                     }
 
+                    // Lighting mode card.
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: modeCol.implicitHeight + 24
+                        radius: theme.radius
+                        color: win.panelColor
+                        border.width: 1
+                        border.color: win.borderColor
+
+                        ColumnLayout {
+                            id: modeCol
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            spacing: 8
+
+                            RowLayout {
+                                Layout.fillWidth: true
+
+                                Label {
+                                    text: qsTr("Mode")
+                                    font.bold: true
+                                    Layout.fillWidth: true
+                                }
+
+                                Label {
+                                    objectName: "modeHint"
+                                    visible: backend.effectMode === "typing"
+                                    text: qsTr("Laptop keys only")
+                                    font.pixelSize: 12
+                                    color: theme.accent
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+
+                                Repeater {
+                                    model: win.lightingModes
+                                    delegate: Button {
+                                        id: modeBtn
+                                        required property var modelData
+                                        objectName: "mode_" + modelData.id
+                                        readonly property bool active: backend.effectMode === modelData.id
+                                        Layout.fillWidth: true
+                                        implicitHeight: 32
+                                        flat: !active
+                                        highlighted: active
+                                        Material.roundedScale: theme.radius
+                                        focusPolicy: Qt.NoFocus
+                                        onClicked: backend.setEffectMode(modelData.id)
+                                        contentItem: Label {
+                                            text: modeBtn.modelData.label
+                                            font.pixelSize: 12
+                                            elide: Text.ElideRight
+                                            color: modeBtn.active ? theme.accentForeground : theme.foreground
+                                            horizontalAlignment: Text.AlignHCenter
+                                            verticalAlignment: Text.AlignVCenter
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Speed control for animated modes.
+                            RowLayout {
+                                visible: backend.effectMode === "breathe"
+                                         || backend.effectMode === "gradient"
+                                         || backend.effectMode === "fireplace"
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Label {
+                                    text: qsTr("Speed")
+                                    font.pixelSize: 12
+                                    color: win.subtleTextColor
+                                }
+
+                                Slider {
+                                    Layout.fillWidth: true
+                                    implicitHeight: 26
+                                    from: 1
+                                    to: 100
+                                    stepSize: 1
+                                    value: backend.effectSpeed
+                                    focusPolicy: Qt.NoFocus
+                                    onMoved: backend.setEffectSpeed(Math.round(value))
+                                }
+
+                                Label {
+                                    Layout.preferredWidth: 36
+                                    horizontalAlignment: Text.AlignRight
+                                    text: win.formatPercent(backend.effectSpeed)
+                                    font.pixelSize: 12
+                                    color: win.subtleTextColor
+                                }
+                            }
+
+                            // Idle fade timeout for Laptop Typing Only mode.
+                            RowLayout {
+                                visible: backend.effectMode === "typing"
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Label {
+                                    text: qsTr("Auto-off")
+                                    font.pixelSize: 12
+                                    color: win.subtleTextColor
+                                }
+
+                                Slider {
+                                    Layout.fillWidth: true
+                                    implicitHeight: 26
+                                    from: 2
+                                    to: 60
+                                    stepSize: 1
+                                    value: backend.typingTimeout
+                                    focusPolicy: Qt.NoFocus
+                                    onMoved: backend.setTypingTimeout(Math.round(value))
+                                }
+
+                                Label {
+                                    Layout.preferredWidth: 38
+                                    horizontalAlignment: Text.AlignRight
+                                    text: win.formatSeconds(backend.typingTimeout)
+                                    font.pixelSize: 12
+                                    color: win.subtleTextColor
+                                }
+                            }
+                        }
+                    }
+
                     // Brightness control card.
                     Rectangle {
                         Layout.fillWidth: true
-                        implicitHeight: brightnessCol.implicitHeight + 24
+                        implicitHeight: brightnessCol.implicitHeight + 22
                         radius: theme.radius
                         color: win.panelColor
                         border.width: 1
@@ -276,8 +434,8 @@ ApplicationWindow {
                         ColumnLayout {
                             id: brightnessCol
                             anchors.fill: parent
-                            anchors.margins: 12
-                            spacing: 6
+                            anchors.margins: 11
+                            spacing: 4
 
                             RowLayout {
                                 Layout.fillWidth: true
@@ -317,7 +475,7 @@ ApplicationWindow {
                                     delegate: Button {
                                         required property int modelData
                                         Layout.fillWidth: true
-                                        implicitHeight: 30
+                                        implicitHeight: 28
                                         flat: backend.brightness !== modelData
                                         highlighted: backend.brightness === modelData
                                         Material.roundedScale: theme.radius
@@ -365,7 +523,7 @@ ApplicationWindow {
                                     objectName: "savePresetButton"
                                     text: qsTr("Save current")
                                     flat: true
-                                    implicitHeight: 32
+                                    implicitHeight: 30
                                     Material.roundedScale: theme.radius
                                     focusPolicy: Qt.NoFocus
                                     onClicked: savePresetDialog.open()
@@ -406,7 +564,7 @@ ApplicationWindow {
                                             readonly property bool active: backend.activePresetId === modelData.id
 
                                             Layout.fillWidth: true
-                                            implicitHeight: 40
+                                            implicitHeight: 38
                                             radius: Math.min(4, theme.radius)
                                             color: active ? theme.colors.selection : theme.background
                                             border.width: 1
@@ -490,7 +648,7 @@ ApplicationWindow {
                                 Layout.preferredWidth: 18
                                 Layout.preferredHeight: 18
                                 radius: Math.min(4, theme.radius)
-                                color: backend.color
+                                color: backend.previewColor
                                 border.width: 1
                                 border.color: win.borderColor
                             }
@@ -658,7 +816,7 @@ ApplicationWindow {
                             spacing: 8
 
                             Label {
-                                text: qsTr("Effect")
+                                text: qsTr("Hardware effect")
                                 font.bold: true
                             }
 
@@ -755,6 +913,7 @@ ApplicationWindow {
                 model: [
                     { keys: "Space", action: qsTr("Toggle keyboard backlight") },
                     { keys: "← / →", action: qsTr("Decrease or increase brightness") },
+                    { keys: "M", action: qsTr("Cycle lighting mode") },
                     { keys: "T", action: qsTr("Match Omarchy theme accent") },
                     { keys: "1–6", action: qsTr("Apply saved preset") },
                     { keys: "S", action: qsTr("Save current settings as preset") },

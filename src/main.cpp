@@ -1,11 +1,13 @@
-// keyglow — configure keyboard backlight brightness and RGB color on Linux.
+// keyglow — configure keyboard backlight brightness, RGB color, and live effects on Linux.
 
 #include <QCoreApplication>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QKeySequence>
+#include <QLockFile>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -27,16 +29,45 @@ bool isHeadlessCommand(int argc, char *argv[]) {
     return arg == QStringLiteral("--help") || arg == QStringLiteral("-h")
         || arg == QStringLiteral("--version") || arg == QStringLiteral("-v")
         || arg == QStringLiteral("apply") || arg == QStringLiteral("set")
-        || arg == QStringLiteral("status");
+        || arg == QStringLiteral("status") || arg == QStringLiteral("daemon");
 }
 
-int runCli(int argc, char *argv[]) {
-    // Headless CLI commands run without a Wayland/X11 display, e.g. from a
-    // systemd user service at login or from scripts.
+int runDaemon(int argc, char *argv[]) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QCoreApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("keyglow"));
-    app.setApplicationVersion(QStringLiteral("0.1.0"));
+    app.setApplicationVersion(QStringLiteral("0.2.0"));
+
+    QLockFile lock(Backend::daemonLockPath());
+    lock.setStaleLockTime(0);
+    if (!lock.tryLock(0))
+        return 0;
+
+    Theme theme;
+    Backend backend(QStringLiteral("/sys/class/leds"),
+                    QString(),
+                    QStringLiteral("/sys/devices/platform/tuxedo_keyboard/kbd_backlight_mode"),
+                    true);
+    backend.setThemeAccent(theme.accent());
+    QObject::connect(&theme, &Theme::changed, &backend, [&theme, &backend] {
+        backend.setThemeAccent(theme.accent());
+    });
+    backend.applySavedConfig();
+    backend.startConfigWatcher();
+
+    return app.exec();
+}
+
+int runCli(int argc, char *argv[]) {
+    if (argc >= 2 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("daemon"))
+        return runDaemon(argc, argv);
+
+    // Headless CLI commands run without a Wayland/X11 display, e.g. from a
+    // systemd user service, bar plugin, or scripts.
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+    QCoreApplication app(argc, argv);
+    app.setApplicationName(QStringLiteral("keyglow"));
+    app.setApplicationVersion(QStringLiteral("0.2.0"));
 
     QTextStream out(stdout);
     QTextStream err(stderr);
@@ -47,9 +78,16 @@ int runCli(int argc, char *argv[]) {
         out << "Usage: keyglow [command] [options]\n\n"
             << "Commands:\n"
             << "  (none)                          Open the Keyglow window\n"
-            << "  apply                           Restore saved color and brightness\n"
-            << "  set [--brightness 0-100] [--color #RRGGBB] [--on|--off]\n"
-            << "                                  Set keyboard backlight and save\n"
+            << "  daemon                          Run background lighting effect service\n"
+            << "  apply                           Restore saved mode, color, and brightness\n"
+            << "  set [options]                   Update keyboard backlight and save:\n"
+            << "      --brightness 0-100          Set brightness percentage\n"
+            << "      --color #RRGGBB             Set RGB hex color\n"
+            << "      --mode static|breathe|gradient|fireplace|typing\n"
+            << "      --speed 1-100               Effect speed\n"
+            << "      --timeout 2-60              Typing mode idle fade timeout (seconds)\n"
+            << "      --match-theme on|off        Sync color to Omarchy theme accent\n"
+            << "      --on | --off | --toggle     Turn backlight on, off, or toggle\n"
             << "  status [--json]                 Print current keyboard backlight state\n"
             << "  --version                       Print version\n";
         return 0;
@@ -75,12 +113,17 @@ int runCli(int argc, char *argv[]) {
             obj.insert(QStringLiteral("powerOn"), backend.powerOn());
             obj.insert(QStringLiteral("brightness"), backend.brightness());
             obj.insert(QStringLiteral("color"), backend.hexColor());
+            obj.insert(QStringLiteral("mode"), backend.effectMode());
+            obj.insert(QStringLiteral("speed"), backend.effectSpeed());
+            obj.insert(QStringLiteral("typingTimeout"), backend.typingTimeout());
             obj.insert(QStringLiteral("matchTheme"), backend.matchTheme());
+            obj.insert(QStringLiteral("daemonRunning"), Backend::isDaemonRunning());
             obj.insert(QStringLiteral("status"), backend.statusCode());
             out << QJsonDocument(obj).toJson(QJsonDocument::Compact) << '\n';
         } else {
             out << "Device: " << (backend.available() ? backend.deviceName() : QStringLiteral("none")) << '\n'
                 << "Power: " << (backend.powerOn() ? QStringLiteral("on") : QStringLiteral("off")) << '\n'
+                << "Mode: " << backend.effectMode() << '\n'
                 << "Brightness: " << backend.brightness() << "%\n"
                 << "Color: " << backend.hexColor() << '\n';
         }
@@ -114,10 +157,40 @@ int runCli(int argc, char *argv[]) {
                     err << "keyglow: color must be a #RRGGBB hex value\n";
                     return 1;
                 }
+            } else if ((flag == QStringLiteral("--mode") || flag == QStringLiteral("-m")) && i + 1 < args.size()) {
+                const QString m = args[++i].trimmed().toLower();
+                if (m != QStringLiteral("static") && m != QStringLiteral("breathe")
+                    && m != QStringLiteral("gradient") && m != QStringLiteral("fireplace")
+                    && m != QStringLiteral("typing")) {
+                    err << "keyglow: mode must be static, breathe, gradient, fireplace, or typing\n";
+                    return 1;
+                }
+                backend.setEffectMode(m);
+            } else if (flag == QStringLiteral("--speed") && i + 1 < args.size()) {
+                bool ok = false;
+                const int sp = args[++i].toInt(&ok);
+                if (!ok || sp < 1 || sp > 100) {
+                    err << "keyglow: speed must be 1..100\n";
+                    return 1;
+                }
+                backend.setEffectSpeed(sp);
+            } else if (flag == QStringLiteral("--timeout") && i + 1 < args.size()) {
+                bool ok = false;
+                const int sec = args[++i].toInt(&ok);
+                if (!ok || sec < 2 || sec > 60) {
+                    err << "keyglow: timeout must be 2..60 seconds\n";
+                    return 1;
+                }
+                backend.setTypingTimeout(sec);
+            } else if (flag == QStringLiteral("--match-theme") && i + 1 < args.size()) {
+                const QString v = args[++i].trimmed().toLower();
+                backend.setMatchTheme(v == QStringLiteral("on") || v == QStringLiteral("true") || v == QStringLiteral("1"));
             } else if (flag == QStringLiteral("--on")) {
                 backend.setPower(true);
             } else if (flag == QStringLiteral("--off")) {
                 backend.setPower(false);
+            } else if (flag == QStringLiteral("--toggle")) {
+                backend.togglePower();
             } else {
                 err << "keyglow: unknown option: " << flag << '\n';
                 return 1;
@@ -145,7 +218,7 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("keyglow"));
-    app.setApplicationVersion(QStringLiteral("0.1.0"));
+    app.setApplicationVersion(QStringLiteral("0.2.0"));
 
     // Matches the window to keyglow.desktop, so the compositor (Wayland app_id)
     // and the launcher pick up the installed icon. The compiled-in copy covers
@@ -166,6 +239,7 @@ int main(int argc, char *argv[]) {
     QObject::connect(&theme, &Theme::changed, &backend, [&theme, &backend] {
         backend.setThemeAccent(theme.accent());
     });
+    backend.startConfigWatcher();
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &backend, &Backend::saveConfigNow);
 
     QQmlApplicationEngine engine;

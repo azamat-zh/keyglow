@@ -1,11 +1,15 @@
 #pragma once
 
 #include <QColor>
+#include <QElapsedTimer>
+#include <QFileSystemWatcher>
 #include <QObject>
 #include <QString>
 #include <QTimer>
 #include <QVariantList>
 #include <QVector>
+
+#include "effectengine.h"
 
 class Backend : public QObject {
     Q_OBJECT
@@ -36,11 +40,19 @@ class Backend : public QObject {
     Q_PROPERTY(qreal saturation READ saturation NOTIFY stateChanged)
     Q_PROPERTY(qreal value READ value NOTIFY stateChanged)
 
+    Q_PROPERTY(QString effectMode READ effectMode NOTIFY stateChanged)
+    Q_PROPERTY(int effectSpeed READ effectSpeed NOTIFY stateChanged)
+    Q_PROPERTY(int typingTimeout READ typingTimeout NOTIFY stateChanged)
+    Q_PROPERTY(QColor previewColor READ previewColor NOTIFY previewChanged)
+    Q_PROPERTY(int previewBrightness READ previewBrightness NOTIFY previewChanged)
+    Q_PROPERTY(bool typingActive READ typingActive NOTIFY previewChanged)
+
     Q_PROPERTY(bool matchTheme READ matchTheme NOTIFY stateChanged)
     Q_PROPERTY(QColor themeAccent READ themeAccent NOTIFY stateChanged)
     Q_PROPERTY(int hardwareMode READ hardwareMode NOTIFY stateChanged)
     Q_PROPERTY(QVariantList presets READ presets NOTIFY presetsChanged)
     Q_PROPERTY(QString activePresetId READ activePresetId NOTIFY stateChanged)
+    Q_PROPERTY(bool windowActive READ windowActive WRITE setWindowActive NOTIFY stateChanged)
 
 public:
     struct Zone {
@@ -58,11 +70,16 @@ public:
         QString name;
         QColor color;
         int brightness = 100;
+        QString mode = QStringLiteral("static");
+        int speed = 50;
+        int typingTimeout = 8;
     };
 
     explicit Backend(const QString &ledsRoot = QStringLiteral("/sys/class/leds"),
                      const QString &configPath = QString(),
                      const QString &platformModePath = QStringLiteral("/sys/devices/platform/tuxedo_keyboard/kbd_backlight_mode"),
+                     bool daemonMode = false,
+                     const QString &interruptsPath = QStringLiteral("/proc/interrupts"),
                      QObject *parent = nullptr);
     ~Backend() override;
 
@@ -92,15 +109,25 @@ public:
     qreal saturation() const { return m_saturation; }
     qreal value() const { return m_value; }
 
+    QString effectMode() const { return m_effectMode; }
+    int effectSpeed() const { return m_effectSpeed; }
+    int typingTimeout() const { return m_typingTimeout; }
+    QColor previewColor() const { return m_previewColor; }
+    int previewBrightness() const { return m_previewBrightness; }
+    bool typingActive() const { return m_typingActive; }
+
     bool matchTheme() const { return m_matchTheme; }
     QColor themeAccent() const { return m_themeAccent; }
     int hardwareMode() const { return m_hardwareMode; }
     QVariantList presets() const;
     QString activePresetId() const;
+    bool windowActive() const { return m_windowActive; }
 
     void setThemeAccent(const QColor &accent);
     void setSelectedZone(int index);
     void setLinkZones(bool linked);
+    void setWindowActive(bool active);
+    void startConfigWatcher();
 
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void togglePower();
@@ -112,6 +139,10 @@ public:
     Q_INVOKABLE bool setHexColor(const QString &hex);
     Q_INVOKABLE void setRgb(int r, int g, int b);
     Q_INVOKABLE void setHsv(qreal h, qreal s, qreal v);
+    Q_INVOKABLE void setEffectMode(const QString &mode);
+    Q_INVOKABLE void setEffectSpeed(int speed);
+    Q_INVOKABLE void setTypingTimeout(int seconds);
+    Q_INVOKABLE void triggerTypingActivity();
     Q_INVOKABLE void setMatchTheme(bool enabled);
     Q_INVOKABLE void toggleMatchTheme();
     Q_INVOKABLE void setHardwareMode(int mode);
@@ -122,15 +153,23 @@ public:
 
     bool applySavedConfig();
     bool saveConfigNow();
+    static QString daemonLockPath();
+    static bool isDaemonRunning();
 
 signals:
     void stateChanged();
     void presetsChanged();
+    void previewChanged();
 
 private:
     void detectHardware();
     void loadConfig();
-    void scheduleSave();
+    void reloadFromExternalConfig();
+    void rearmConfigWatcher();
+    void scheduleSave(bool immediate = false);
+    void updateEffectLoop();
+    void onEffectTick();
+    bool applyFrameToHardware(const QColor &frameColor, int brightnessPct, bool force = false);
     bool applyToHardware();
     void syncHsvFromColor(const QColor &c);
     QColor activeColor() const;
@@ -143,6 +182,8 @@ private:
     QString m_ledsRoot;
     QString m_configPath;
     QString m_platformModePath;
+    bool m_daemonMode = false;
+    bool m_windowActive = true;
 
     QVector<Zone> m_zones;
     bool m_supportsModes = false;
@@ -158,6 +199,13 @@ private:
     qreal m_saturation = 0.0;
     qreal m_value = 1.0;
 
+    QString m_effectMode = QStringLiteral("static");
+    int m_effectSpeed = 50;
+    int m_typingTimeout = 8;
+    QColor m_previewColor = Qt::white;
+    int m_previewBrightness = 50;
+    bool m_typingActive = false;
+
     bool m_matchTheme = false;
     QColor m_themeAccent = QColor(QStringLiteral("#FFD60A"));
 
@@ -167,5 +215,18 @@ private:
     QVector<Preset> m_presets;
     bool m_hasSavedConfig = false;
     bool m_dirtyConfig = false;
+    bool m_suppressWatcher = false;
+    QByteArray m_lastSavedPayload;
+
     QTimer m_saveTimer;
+    QTimer m_effectTimer;
+    QElapsedTimer m_clock;
+    double m_lastTypingAtSec = -1000.0;
+    double m_typingWakeAtSec = -1000.0;
+
+    QColor m_lastHwColor;
+    int m_lastHwRawBrightness = -1;
+
+    LaptopKeyWatcher m_keyWatcher;
+    QFileSystemWatcher m_configWatcher;
 };
