@@ -167,6 +167,8 @@ private:
     void reloadFromExternalConfig();
     void rearmConfigWatcher();
     void scheduleSave(bool immediate = false);
+    bool deferToDaemon() const;
+    void startTransition(const QColor &toColor, int toBrightnessPct, double durationSec);
     void updateEffectLoop();
     void onEffectTick();
     bool applyFrameToHardware(const QColor &frameColor, int brightnessPct, bool force = false);
@@ -226,6 +228,17 @@ private:
 
     QColor m_lastHwColor;
     int m_lastHwRawBrightness = -1;
+
+    // Smooth gradual transitions for On/Off, brightness, and static color changes.
+    bool m_transitionActive = false;
+    double m_transitionStartSec = 0.0;
+    double m_transitionDurationSec = 0.45;
+    QColor m_transitionFromColor = Qt::white;
+    QColor m_transitionToColor = Qt::white;
+    double m_transitionFromBrightness = 0.0;
+    double m_transitionToBrightness = 0.0;
+    QColor m_currentOutputColor = Qt::white;
+    double m_currentOutputBrightness = 0.0;
 
     LaptopKeyWatcher m_keyWatcher;
     QFileSystemWatcher m_configWatcher;

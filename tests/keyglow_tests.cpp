@@ -433,6 +433,29 @@ private slots:
         QVERIFY(readText(leds + "/rgb:kbd_backlight/brightness").toInt() > 0);
     }
 
+    void daemonFadesOnAndOffGradually() {
+        QTemporaryDir dir;
+        const QString leds = dir.path() + "/leds";
+        QVERIFY(makeFakeLed(leds, "rgb:kbd_backlight", 204, 255, "137 180 250"));
+
+        Backend daemon(leds, dir.path() + "/cfg.json", dir.path() + "/no_mode", true);
+        QCOMPARE(daemon.brightness(), 80);
+
+        // Switching off should ramp down smoothly instead of snapping to 0 immediately.
+        daemon.setPower(false);
+        QTest::qWait(200);
+        const int midOff = readText(leds + "/rgb:kbd_backlight/brightness").toInt();
+        QVERIFY2(midOff > 0 && midOff < 204, qPrintable(QString("expected mid-fade, got %1").arg(midOff)));
+        QTRY_COMPARE_WITH_TIMEOUT(readText(leds + "/rgb:kbd_backlight/brightness").toInt(), 0, 1000);
+
+        // Switching back on should ramp up smoothly to 80% (204).
+        daemon.setPower(true);
+        QTest::qWait(200);
+        const int midOn = readText(leds + "/rgb:kbd_backlight/brightness").toInt();
+        QVERIFY2(midOn > 0 && midOn < 204, qPrintable(QString("expected mid-fade-in, got %1").arg(midOn)));
+        QTRY_COMPARE_WITH_TIMEOUT(readText(leds + "/rgb:kbd_backlight/brightness").toInt(), 204, 1000);
+    }
+
     void themeFallsBack() {
         QTemporaryDir dir;
         Theme theme(dir.path());

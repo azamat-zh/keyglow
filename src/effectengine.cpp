@@ -101,8 +101,8 @@ EffectFrame EffectEngine::computeFrame(const EffectParams &params,
         if (idleSec < 0.0)
             return {base, 0};
         const double holdSec = qBound(2, params.typingTimeoutSec, 60);
-        const double fadeInSec = 0.18;
-        const double fadeOutSec = 0.95;
+        const double fadeInSec = 0.35;
+        const double fadeOutSec = 1.20;
 
         double factor = 0.0;
         if (idleSec <= holdSec) {

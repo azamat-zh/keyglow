@@ -94,6 +94,13 @@ Backend::Backend(const QString &ledsRoot,
 
     m_previewColor = activeColor();
     m_previewBrightness = m_brightness;
+    if (!m_zones.isEmpty()) {
+        m_currentOutputColor = m_zones.first().color;
+        m_currentOutputBrightness = rawToPercent(m_zones.first().rawBrightness, m_zones.first().maxBrightness);
+    } else {
+        m_currentOutputColor = m_previewColor;
+        m_currentOutputBrightness = m_brightness;
+    }
     updateEffectLoop();
 }
 
@@ -286,11 +293,16 @@ void Backend::setBrightness(int percent) {
     if (!EffectEngine::isDynamicMode(m_effectMode) || m_brightness == 0) {
         m_previewColor = activeColor();
         m_previewBrightness = m_brightness;
-        applyToHardware();
+        if (m_daemonMode) {
+            const bool powerEdge = (m_brightness == 0) != (qRound(m_currentOutputBrightness) == 0);
+            startTransition(activeColor(), m_brightness, powerEdge ? 0.50 : 0.22);
+        } else if (!deferToDaemon()) {
+            applyToHardware();
+        }
         emit previewChanged();
     }
     updateEffectLoop();
-    scheduleSave(!m_daemonMode && EffectEngine::isDynamicMode(m_effectMode));
+    scheduleSave(!m_daemonMode && (deferToDaemon() || EffectEngine::isDynamicMode(m_effectMode)));
     if (changed || m_statusCode != QStringLiteral("ok"))
         emit stateChanged();
 }
@@ -318,11 +330,15 @@ void Backend::setColor(const QColor &c) {
     if (!EffectEngine::isDynamicMode(m_effectMode)) {
         m_previewColor = opaque;
         m_previewBrightness = m_brightness;
-        applyToHardware();
+        if (m_daemonMode) {
+            startTransition(opaque, m_brightness, 0.25);
+        } else if (!deferToDaemon()) {
+            applyToHardware();
+        }
         emit previewChanged();
     }
     updateEffectLoop();
-    scheduleSave();
+    scheduleSave(!m_daemonMode && deferToDaemon());
     emit stateChanged();
 }
 
@@ -361,7 +377,11 @@ void Backend::setHsv(qreal h, qreal s, qreal v) {
     if (!EffectEngine::isDynamicMode(m_effectMode)) {
         m_previewColor = c;
         m_previewBrightness = m_brightness;
-        applyToHardware();
+        if (m_daemonMode) {
+            startTransition(c, m_brightness, 0.20);
+        } else if (!deferToDaemon()) {
+            applyToHardware();
+        }
         emit previewChanged();
     }
     updateEffectLoop();
@@ -388,7 +408,11 @@ void Backend::setEffectMode(const QString &mode) {
     if (!EffectEngine::isDynamicMode(m_effectMode)) {
         m_previewColor = activeColor();
         m_previewBrightness = m_brightness;
-        applyToHardware();
+        if (m_daemonMode) {
+            startTransition(activeColor(), m_brightness, 0.35);
+        } else if (!deferToDaemon()) {
+            applyToHardware();
+        }
         emit previewChanged();
     }
     updateEffectLoop();
@@ -442,7 +466,11 @@ void Backend::setMatchTheme(bool enabled) {
         if (!EffectEngine::isDynamicMode(m_effectMode)) {
             m_previewColor = m_themeAccent;
             m_previewBrightness = m_brightness;
-            applyToHardware();
+            if (m_daemonMode) {
+                startTransition(m_themeAccent, m_brightness, 0.30);
+            } else if (!deferToDaemon()) {
+                applyToHardware();
+            }
             emit previewChanged();
         }
         updateEffectLoop();
@@ -497,7 +525,11 @@ void Backend::applyPreset(int index) {
     if (!EffectEngine::isDynamicMode(m_effectMode)) {
         m_previewColor = activeColor();
         m_previewBrightness = m_brightness;
-        applyToHardware();
+        if (m_daemonMode) {
+            startTransition(activeColor(), m_brightness, 0.40);
+        } else if (!deferToDaemon()) {
+            applyToHardware();
+        }
         emit previewChanged();
     }
     updateEffectLoop();
@@ -562,6 +594,11 @@ bool Backend::applySavedConfig() {
         z.rawBrightness = percentToRaw(m_brightness, z.maxBrightness);
     if (EffectEngine::isDynamicMode(m_effectMode) && powerOn()) {
         onEffectTick();
+        return m_statusCode == QStringLiteral("ok");
+    }
+    if (m_daemonMode) {
+        // Fade smoothly in on startup/apply rather than snapping from 0.
+        startTransition(activeColor(), m_brightness, 0.50);
         return m_statusCode == QStringLiteral("ok");
     }
     return applyToHardware();
@@ -781,6 +818,7 @@ void Backend::reloadFromExternalConfig() {
         return;
 
     const QString prevMode = m_effectMode;
+    const bool prevPower = powerOn();
     loadConfig();
     if (m_effectMode == QStringLiteral("typing") && prevMode != QStringLiteral("typing")) {
         m_lastTypingAtSec = -1000.0;
@@ -789,9 +827,12 @@ void Backend::reloadFromExternalConfig() {
     }
 
     if (m_daemonMode) {
-        m_lastHwRawBrightness = -1;
-        if (!EffectEngine::isDynamicMode(m_effectMode) || !powerOn())
-            applyToHardware();
+        if (!EffectEngine::isDynamicMode(m_effectMode) || !powerOn()) {
+            const bool powerToggled = (prevPower != powerOn());
+            startTransition(activeColor(), m_brightness, powerToggled ? 0.50 : 0.25);
+        } else {
+            m_transitionActive = false;
+        }
     } else if (!EffectEngine::isDynamicMode(m_effectMode)) {
         m_previewColor = activeColor();
         m_previewBrightness = m_brightness;
@@ -831,9 +872,38 @@ void Backend::scheduleSave(bool immediate) {
     }
 }
 
+bool Backend::deferToDaemon() const {
+    return !m_daemonMode && m_ledsRoot == QStringLiteral("/sys/class/leds") && isDaemonRunning();
+}
+
+void Backend::startTransition(const QColor &toColor, int toBrightnessPct, double durationSec) {
+    const double target = qBound(0, toBrightnessPct, 100);
+    const QColor destColor = toColor.isValid() ? toColor : Qt::white;
+    // If nothing changed, settle immediately without starting the timer.
+    if (qRound(m_currentOutputBrightness) == qRound(target)
+        && (!supportsRgb() || m_currentOutputColor == destColor)) {
+        m_transitionActive = false;
+        applyFrameToHardware(destColor, qRound(target), false);
+        return;
+    }
+
+    m_transitionFromColor = m_currentOutputColor.isValid() ? m_currentOutputColor : destColor;
+    m_transitionToColor = destColor;
+    m_transitionFromBrightness = m_currentOutputBrightness;
+    m_transitionToBrightness = target;
+    m_transitionStartSec = m_clock.elapsed() / 1000.0;
+    m_transitionDurationSec = qMax(0.06, durationSec);
+    m_transitionActive = true;
+
+    if (!m_effectTimer.isActive())
+        m_effectTimer.start();
+    onEffectTick();
+}
+
 void Backend::updateEffectLoop() {
     const bool dynamic = EffectEngine::isDynamicMode(m_effectMode) && powerOn();
-    const bool shouldAnimate = dynamic && (m_daemonMode || m_windowActive);
+    const bool shouldAnimate = (dynamic && (m_daemonMode || m_windowActive))
+        || (m_transitionActive && m_daemonMode);
 
     if (m_effectMode == QStringLiteral("typing") && powerOn() && (m_daemonMode || m_windowActive)) {
         m_keyWatcher.start();
@@ -862,6 +932,32 @@ void Backend::updateEffectLoop() {
 
 void Backend::onEffectTick() {
     const double now = m_clock.elapsed() / 1000.0;
+
+    if (m_transitionActive && (!EffectEngine::isDynamicMode(m_effectMode) || !powerOn())) {
+        const double t = qBound(0.0, (now - m_transitionStartSec) / m_transitionDurationSec, 1.0);
+        // Cubic smoothstep easing for a natural, gradual fade on/off.
+        const double eased = t * t * (3.0 - 2.0 * t);
+        const double b = m_transitionFromBrightness
+            + (m_transitionToBrightness - m_transitionFromBrightness) * eased;
+        const QColor c(
+            qRound(m_transitionFromColor.red() + (m_transitionToColor.red() - m_transitionFromColor.red()) * eased),
+            qRound(m_transitionFromColor.green() + (m_transitionToColor.green() - m_transitionFromColor.green()) * eased),
+            qRound(m_transitionFromColor.blue() + (m_transitionToColor.blue() - m_transitionFromColor.blue()) * eased));
+
+        m_currentOutputColor = c;
+        m_currentOutputBrightness = b;
+        applyFrameToHardware(c, qRound(b), false);
+
+        if (t >= 1.0) {
+            m_transitionActive = false;
+            m_currentOutputColor = m_transitionToColor;
+            m_currentOutputBrightness = m_transitionToBrightness;
+            applyFrameToHardware(m_transitionToColor, qRound(m_transitionToBrightness), false);
+            m_effectTimer.stop();
+        }
+        return;
+    }
+
     EffectParams params;
     params.mode = m_effectMode;
     params.baseColor = activeColor();
@@ -884,8 +980,11 @@ void Backend::onEffectTick() {
 
     // In daemon mode, always drive hardware; in standalone GUI mode, drive
     // hardware only if the background daemon isn't already running.
-    if (m_daemonMode || !isDaemonRunning())
+    if (m_daemonMode || !deferToDaemon()) {
+        m_currentOutputColor = frame.color;
+        m_currentOutputBrightness = frame.brightness;
         applyFrameToHardware(frame.color, frame.brightness, false);
+    }
 }
 
 bool Backend::applyFrameToHardware(const QColor &frameColor, int brightnessPct, bool force) {
