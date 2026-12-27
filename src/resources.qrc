@@ -1,0 +1,11 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="Main.qml">Main.qml</file>
+        <file alias="ColorPad.qml">ColorPad.qml</file>
+        <file alias="KeyboardPreview.qml">KeyboardPreview.qml</file>
+        <file alias="keyglow.svg">../share/keyglow.svg</file>
+        <file alias="i18n/en.json">i18n/en.json</file>
+        <file alias="i18n/da.json">i18n/da.json</file>
+        <file alias="i18n/ar.json">i18n/ar.json</file>
+    </qresource>
+</RCC>

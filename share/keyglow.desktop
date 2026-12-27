@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Keyglow
+Comment=Configure keyboard backlight brightness and RGB color
+Comment[da]=Indstil tastaturets baggrundslys og RGB-farve
+Comment[ar]=ضبط سطوع ولون إضاءة لوحة المفاتيح
+Exec=keyglow
+Icon=keyglow
+Terminal=false
+Categories=Utility;HardwareSettings;
+StartupWMClass=keyglow
